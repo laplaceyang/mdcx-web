@@ -184,12 +184,12 @@ class TestToCrawlerData:
         assert data.tags == ["ギリモザ", "痴女"]
         assert data.mosaic == "有码"
 
-    def test_thumb_from_mono_small(self):
-        """mono 无 large 时应取 small(ps.jpg) 作为 thumb。"""
+    def test_thumb_from_mono_prefers_derived_large(self):
+        """mono 接口只给 ps/pt 时，应先取由 ps 推导的 pl 大图（失效回退见 TestMonoFloorFallback）。"""
         crawler = DmmApiCrawler(client=None)
         item = _make_api_item()
         data = crawler._to_crawler_data(item, fallback_number="SSIS-200")
-        assert "ssis200ps.jpg" in data.thumb
+        assert "ssis200pl.jpg" in data.thumb
 
     def test_thumb_from_digital_large(self):
         """digital 有 large 时应取 pl.jpg 作为 thumb。"""
@@ -292,6 +292,48 @@ class TestBuildApiUrl:
         assert "site=FANZA" in url
         assert "service=digital" in url
         assert "floor=videoa" in url
+
+    def test_url_can_target_mono_floor(self):
+        """没有数字版的片在 mono/dvd 实体碟楼层。"""
+        url = DmmApiCrawler._build_api_url(service="mono", floor="dvd", keyword="abp001", sort="match", hits="20")
+        assert "site=FANZA" in url
+        assert "service=mono" in url
+        assert "floor=dvd" in url
+        assert "keyword=abp001" in url
+
+
+class TestMonoSearchKeywords:
+    """_mono_search_keywords：实体碟 cid 不补零（118abp001），用去横杠的小写番号检索。"""
+
+    def test_standard_number_strips_dash_without_padding(self):
+        assert DmmApiCrawler._mono_search_keywords("ABP-001") == ["abp001"]
+
+    def test_multi_dash_series_is_joined(self):
+        assert DmmApiCrawler._mono_search_keywords("A-122B-016") == ["a122b016"]
+
+    def test_number_without_dash_is_lowercased(self):
+        assert DmmApiCrawler._mono_search_keywords("SSIS001") == ["ssis001"]
+
+
+class TestThumbCandidates:
+    """实体碟楼层接口只给 pt/ps：由 ps 推导同路径的 pl 大图并排在最前。"""
+
+    def test_mono_item_prefers_derived_large(self):
+        candidates = DmmApiCrawler._thumb_candidates(_make_api_item())
+        assert [url.rsplit("/", 1)[-1] for url in candidates] == ["ssis200pl.jpg", "ssis200ps.jpg", "ssis200pt.jpg"]
+
+    def test_item_with_large_keeps_api_order(self):
+        item = _make_api_item(
+            imageURL={
+                "large": "https://pics.dmm.co.jp/digital/video/ssis00200/ssis00200pl.jpg",
+                "small": "https://pics.dmm.co.jp/digital/video/ssis00200/ssis00200ps.jpg",
+            }
+        )
+        assert DmmApiCrawler._thumb_candidates(item) == item.thumb_urls
+
+    def test_small_not_ending_with_ps_is_not_derived(self):
+        item = _make_api_item(imageURL={"small": "https://pics.dmm.co.jp/mono/movie/adult/ssis200/cover.jpg"})
+        assert DmmApiCrawler._thumb_candidates(item) == ["https://pics.dmm.co.jp/mono/movie/adult/ssis200/cover.jpg"]
 
 
 class TestSearchKeywords:
@@ -476,3 +518,157 @@ class TestRisk400Retry:
         client, sleeps = await self._run_expecting_error(monkeypatch, [(None, _PLAIN_400_ERROR)])
         assert len(client.calls) == 1
         assert sleeps == []
+
+
+def _response(items: list[dict]) -> dict:
+    return {"result": {"status": 200, "items": items}}
+
+
+def _mono_item_dict() -> dict:
+    """mono/dvd 楼层的真实响应形态：带厂牌前缀且不补零的 cid，imageURL 只有 pt/ps。"""
+    return _make_api_item(
+        service_code="mono",
+        content_id="118abp001",
+        product_id="118abp001",
+        date="2014-05-01 10:00:00",
+        volume=140,
+        imageURL={
+            "list": "https://pics.dmm.co.jp/mono/movie/adult/118abp001/118abp001pt.jpg",
+            "small": "https://pics.dmm.co.jp/mono/movie/adult/118abp001/118abp001ps.jpg",
+        },
+        sampleImageURL={"sample_s": {"image": ["https://pics.dmm.co.jp/digital/video/118abp001/118abp001-1.jpg"]}},
+        iteminfo={
+            "actress": [{"name": "テスト女優"}],
+            "director": [{"name": "テスト監督"}],
+            "genre": [{"name": "エステ"}],
+            "maker": [{"name": "テストメーカー"}],
+            "label": [{"name": "テストレーベル"}],
+            "series": [{"name": "テストシリーズ"}],
+        },
+        URL="https://www.dmm.co.jp/mono/dvd/-/detail/=/cid=118abp001/",
+        affiliateURL="https://al.fanza.co.jp/?l=999&q=118abp001",
+    ).model_dump()
+
+
+def _unrelated_digital_item_dict() -> dict:
+    return _make_api_item(
+        service_code="digital",
+        content_id="abpn00001",
+        product_id="abpn00001",
+        imageURL={"large": "https://pics.dmm.co.jp/digital/video/abpn00001/abpn00001pl.jpg"},
+        iteminfo={},
+        URL="https://www.dmm.co.jp/digital/videoa/-/detail/=/cid=abpn00001/",
+        affiliateURL="https://al.fanza.co.jp/?l=999&q=abpn00001",
+    ).model_dump()
+
+
+@pytest.mark.asyncio
+class TestMonoFloorFallback:
+    """数字楼层未命中时查 mono/dvd 实体碟楼层（只有实体碟的片此前被误报「API 搜索无精确匹配」）。"""
+
+    async def _run(
+        self,
+        monkeypatch,
+        responses: list[tuple[Any | None, str]],
+        *,
+        number: str = "ABP-001",
+        thumb_valid=lambda url: url.endswith("pl.jpg"),
+    ):
+        client = _StubJsonClient(responses)
+        crawler = DmmApiCrawler(client=client)
+        calls: dict[str, Any] = {"trailer": 0, "thumb_candidates": None}
+
+        async def _fake_trailer(_ctx, _item):
+            calls["trailer"] += 1
+            return "https://example.com/trailer.mp4"
+
+        async def _fake_pick_first_valid(_ctx, urls, *, label):
+            calls["thumb_candidates"] = list(urls)
+            return next((url for url in urls if thumb_valid(url)), "")
+
+        async def _no_post_process(_ctx, res):
+            return res
+
+        monkeypatch.setattr(crawler, "_fetch_trailer", _fake_trailer)
+        monkeypatch.setattr(crawler, "_pick_first_valid_image", _fake_pick_first_valid)
+        monkeypatch.setattr(crawler, "post_process", _no_post_process)
+        ctx = crawler.new_context(CrawlerInput.empty())
+        ctx.input.number = number
+        result = await crawler._run(ctx)
+        return result, client, calls
+
+    async def test_falls_back_to_mono_when_digital_has_no_result(self, monkeypatch):
+        # 数字楼层依次搜 cid 形态、厂牌词两个关键词，都无结果后才查实体碟楼层
+        result, client, calls = await self._run(
+            monkeypatch, [(_response([]), ""), (_response([]), ""), (_response([_mono_item_dict()]), "")]
+        )
+
+        assert result.actors == ["テスト女優"]
+        assert result.studio == "テストメーカー"
+        assert result.publisher == "テストレーベル"
+        assert result.release == "2014-05-01"
+        assert result.runtime == "140"
+        assert result.extrafanart == ["https://pics.dmm.co.jp/digital/video/118abp001/118abp001jp-1.jpg"]
+        assert [url.split("service=")[1].split("&")[0] for url in client.calls] == ["digital", "digital", "mono"]
+        # 实体碟楼层的 keyword 为去横杠的小写番号
+        assert "floor=dvd" in client.calls[2]
+        assert "keyword=abp001" in client.calls[2]
+        # 实体碟条目：封面取推导的 pl 大图，不请求预告片
+        assert result.thumb.endswith("118abp001pl.jpg")
+        assert calls["trailer"] == 0
+
+    async def test_falls_back_to_mono_when_digital_has_only_unrelated_items(self, monkeypatch):
+        """数字楼层有结果但没有精确匹配（厂牌词搜出的无关影片）时，同样转查实体碟楼层。"""
+        result, client, _calls = await self._run(
+            monkeypatch,
+            [
+                (_response([_unrelated_digital_item_dict()]), ""),
+                (_response([_mono_item_dict()]), ""),
+            ],
+        )
+
+        assert [url.split("service=")[1].split("&")[0] for url in client.calls] == ["digital", "mono"]
+        assert result.actors == ["テスト女優"]
+
+    async def test_raises_no_exact_match_when_both_floors_miss(self, monkeypatch):
+        with pytest.raises(CrawlerException, match="API 搜索无精确匹配"):
+            await self._run(
+                monkeypatch,
+                [(_response([_unrelated_digital_item_dict()]), ""), (_response([_unrelated_digital_item_dict()]), "")],
+            )
+
+    async def test_raises_no_result_when_digital_and_mono_are_empty(self, monkeypatch):
+        with pytest.raises(CrawlerException, match="API 无搜索结果"):
+            await self._run(monkeypatch, [(_response([]), ""), (_response([]), "")])
+
+    async def test_mono_request_failure_surfaces_as_request_error(self, monkeypatch):
+        with pytest.raises(CrawlerException, match="API 请求失败"):
+            await self._run(
+                monkeypatch, [(_response([_unrelated_digital_item_dict()]), ""), (None, "请求超时")]
+            )
+
+    async def test_digital_hit_skips_mono_floor(self, monkeypatch):
+        result, client, calls = await self._run(
+            monkeypatch, [(_success_response(), "")], number="MEYD-286", thumb_valid=lambda _url: False
+        )
+
+        assert len(client.calls) == 1
+        assert "service=digital" in client.calls[0]
+        assert result.actors == ["松下紗栄子"]
+        # 数字条目的封面不在 _run 里预校验，仍交给 post_process
+        assert calls["thumb_candidates"] is None
+        assert calls["trailer"] == 1
+
+    async def test_mono_thumb_falls_back_to_small_when_large_invalid(self, monkeypatch):
+        result, _client, calls = await self._run(
+            monkeypatch,
+            [(_response([]), ""), (_response([]), ""), (_response([_mono_item_dict()]), "")],
+            thumb_valid=lambda url: not url.endswith("pl.jpg"),
+        )
+
+        assert [url.rsplit("/", 1)[-1] for url in calls["thumb_candidates"]] == [
+            "118abp001pl.jpg",
+            "118abp001ps.jpg",
+            "118abp001pt.jpg",
+        ]
+        assert result.thumb.endswith("118abp001ps.jpg")

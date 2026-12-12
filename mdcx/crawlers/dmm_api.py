@@ -137,17 +137,18 @@ class DmmApiCrawler(DmmCrawler):
         return str(getattr(manager.config, "dmm_affiliate_id", "") or "").strip() or _DEFAULT_AFFILIATE_ID
 
     @classmethod
-    def _build_api_url(cls, **params: str) -> str:
+    def _build_api_url(cls, *, service: str = "digital", floor: str = "videoa", **params: str) -> str:
         # DMM affiliate v3 必填 site（缺失直接 400），keyword 搜索只在具体楼层生效
-        # （不带 service/floor 时返回 0 结果），数字作品走 digital/videoa 楼层
+        # （不带 service/floor 时返回 0 结果），数字作品走 digital/videoa 楼层，
+        # 没有数字版的片在 mono/dvd 实体碟楼层
         query = urlencode(
             {
                 "api_id": cls._api_id(),
                 "affiliate_id": cls._affiliate_id(),
                 "output": "json",
                 "site": "FANZA",
-                "service": "digital",
-                "floor": "videoa",
+                "service": service,
+                "floor": floor,
                 **params,
             }
         )
@@ -176,6 +177,39 @@ class DmmApiCrawler(DmmCrawler):
             if re.fullmatch(r"[A-Za-z]+\d+[A-Za-z]+", series):
                 return [f"{series.lower()}{m.group(2).zfill(5)}", series.lower()]
         return [stripped]
+
+    @staticmethod
+    def _mono_search_keywords(number: str) -> list[str]:
+        """实体碟楼层的候选关键词.
+
+        实体碟 content_id 不补零且带厂牌前缀（118abp001），cid 形态无从构造；
+        实测去横杠的小写番号（abp001）作为 keyword 可精确搜到。
+        """
+        stripped = number.strip()
+        m = re.fullmatch(r"(.+)-(\d{1,5})", stripped)
+        if m:
+            return [f"{m.group(1).replace('-', '').lower()}{m.group(2)}"]
+        return [stripped.lower()]
+
+    @staticmethod
+    def _derived_large_thumb(item: _DmmApiItem) -> str:
+        """由接口给出的 ps 小图推导同路径的 pl 大图地址.
+
+        实体碟楼层的 imageURL 只给 pt/ps（2026-12-12 实测），但同路径的 pl 大图存在。
+        接口已给出 large、或无从推导时返回空串。
+        """
+        image_urls = item.imageURL or {}
+        small = image_urls.get("small") or ""
+        if image_urls.get("large") or not small:
+            return ""
+        derived = re.sub(r"ps\.jpg$", "pl.jpg", small)
+        return derived if derived != small else ""
+
+    @classmethod
+    def _thumb_candidates(cls, item: _DmmApiItem) -> list[str]:
+        """封面候选：推导出的 pl 大图优先，其后是接口给出的顺序."""
+        derived = cls._derived_large_thumb(item)
+        return [derived, *item.thumb_urls] if derived else item.thumb_urls
 
     @staticmethod
     def _match_score(item: _DmmApiItem, number_clean: str) -> int:
@@ -241,6 +275,40 @@ class DmmApiCrawler(DmmCrawler):
             await asyncio.sleep(wait)
         return None, error
 
+    async def _request_items(self, ctx: DMMContext, api_url: str) -> list[_DmmApiItem]:
+        response, error = await self._get_json_with_risk_retry(ctx, api_url)
+        if response is None:
+            raise CrawlerException(f"API 请求失败: {error}")
+
+        result = response.get("result", {}) or {}
+        status_code = result.get("status")
+        if status_code != 200:
+            raise CrawlerException(f"API 返回错误: status={status_code}, message={result.get('message', '')}")
+
+        raw_items = result.get("items", []) or []
+        return [_DmmApiItem.model_validate(item) for item in raw_items]
+
+    async def _search_mono_floor(self, ctx: DMMContext, number: str) -> _DmmApiItem | None:
+        """数字楼层未命中时查实体碟楼层（mono/dvd）.
+
+        没有数字版的片（实测 プレステージ 厂牌）只以实体碟在售，接口字段同样完整；
+        已下架的片两个楼层都查不到。
+        """
+        for keyword in self._mono_search_keywords(number):
+            api_url = self._build_api_url(service="mono", floor="dvd", keyword=keyword, sort="match", hits="20")
+            ctx.debug(f"API URL(mono): {api_url}")
+            ctx.debug_info.search_urls = [*(ctx.debug_info.search_urls or []), api_url]
+
+            items = await self._request_items(ctx, api_url)
+            if not items:
+                continue
+            best = self._find_best_item(items, number)
+            if best:
+                ctx.debug(f"实体碟楼层命中: content_id={best.content_id} title={best.title!r}")
+                return best
+            ctx.debug(f"实体碟楼层未找到匹配项，共 {len(items)} 条结果")
+        return None
+
     @override
     async def _run(self, ctx: DMMContext) -> CrawlerResult:
         number = ctx.input.number.strip()
@@ -257,24 +325,17 @@ class DmmApiCrawler(DmmCrawler):
             ctx.debug(f"API URL: {api_url}")
             ctx.debug_info.search_urls = list(search_urls)
 
-            response, error = await self._get_json_with_risk_retry(ctx, api_url)
-            if response is None:
-                raise CrawlerException(f"API 请求失败: {error}")
-
-            result = response.get("result", {}) or {}
-            status_code = result.get("status")
-            if status_code != 200:
-                raise CrawlerException(f"API 返回错误: status={status_code}, message={result.get('message', '')}")
-
-            raw_items = result.get("items", []) or []
-            if raw_items:
-                items = [_DmmApiItem.model_validate(item) for item in raw_items]
+            items = await self._request_items(ctx, api_url)
+            if items:
                 break
 
-        if not items:
-            raise CrawlerException(f"API 无搜索结果: {number}")
         best = self._find_best_item(items, number)
-        if not best:
+        if best is None:
+            # 数字楼层未命中：没有数字版的片只在实体碟楼层有
+            best = await self._search_mono_floor(ctx, number)
+        if best is None:
+            if not items:
+                raise CrawlerException(f"API 无搜索结果: {number}")
             ctx.debug(f"未找到匹配项，共 {len(items)} 条结果")
             raise CrawlerException(f"API 搜索无精确匹配: {number}")
 
@@ -284,12 +345,20 @@ class DmmApiCrawler(DmmCrawler):
         if not data.title and not data.thumb:
             raise CrawlerException("API 返回空内容")
 
+        # 推导出的 pl 大图未必存在：按候选顺序校验，失效回退接口给出的小图
+        if self._derived_large_thumb(best):
+            data.thumb = await self._pick_first_valid_image(
+                ctx, [self._with_https(u) for u in self._thumb_candidates(best) if u], label="最终图片 thumb"
+            )
+
         ctx.debug_info.detail_urls = [str(best.affiliateURL or best.URL or data.external_id)]
 
-        trailer = await self._fetch_trailer(ctx, best)
-        if trailer:
-            data.trailer = trailer
-            ctx.debug(f"预告片: {trailer}")
+        # 实体碟条目没有数字版详情页，预告片请求必落空
+        if best.service_code != "mono":
+            trailer = await self._fetch_trailer(ctx, best)
+            if trailer:
+                data.trailer = trailer
+                ctx.debug(f"预告片: {trailer}")
 
         data.source = self.site().value
         result_data = data.to_result()
@@ -334,7 +403,7 @@ class DmmApiCrawler(DmmCrawler):
 
     def _to_crawler_data(self, item: _DmmApiItem, *, fallback_number: str) -> CrawlerData:
         title = str(item.title or "").strip()
-        thumb_urls = [self._with_https(u) for u in item.thumb_urls if u]
+        thumb_urls = [self._with_https(u) for u in self._thumb_candidates(item) if u]
         thumb = thumb_urls[0] if thumb_urls else ""
         # poster 留空，由 post_process 的 _finalize_result_images 从 thumb 派生（pl→ps）
 
